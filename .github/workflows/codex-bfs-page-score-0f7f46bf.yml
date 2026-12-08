@@ -1,0 +1,298 @@
+name: Validate Crawl4AI BFS result scores
+on:
+  push:
+    branches: [validation/bfs-page-score-0f7f46bf]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SOURCE_BASE: '4271a7b7a1e61c3af9f3c0c87ac1bdec2dbe7a3f'
+      SOURCE_BASE_TREE: '7af66673e6e576d3aec435d9bbc78a77d40a2ac2'
+      SOURCE_HEAD: 'e45f809b6d25b919077346af57bd65673424f1bd'
+      SOURCE_HEAD_TREE: 'e7cdf9f8f01dc96e0b1269100a4dc08549ca5cc0'
+      SOURCE_TEST: 'tests/deep_crawling/test_bfs_result_scores.py'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Verify event and both exact source trees
+        shell: bash
+        run: |
+          test "$GITHUB_REPOSITORY" = GoldArowana/crawl4ai
+          test "$GITHUB_REF" = refs/heads/validation/bfs-page-score-0f7f46bf
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$SOURCE_HEAD"
+          test "$(git rev-parse HEAD^^)" = "$SOURCE_BASE"
+          test "$(git diff-tree --no-commit-id --name-only HEAD^ HEAD -r)" = .github/workflows/codex-bfs-page-score-0f7f46bf.yml
+          git worktree add --detach "$RUNNER_TEMP/head" "$SOURCE_HEAD"
+          git worktree add --detach "$RUNNER_TEMP/base" "$SOURCE_BASE"
+          test "$(git -C "$RUNNER_TEMP/head" rev-parse HEAD^{tree})" = "$SOURCE_HEAD_TREE"
+          test "$(git -C "$RUNNER_TEMP/base" rev-parse HEAD^{tree})" = "$SOURCE_BASE_TREE"
+          git -C "$RUNNER_TEMP/head" diff HEAD --exit-code
+          git -C "$RUNNER_TEMP/base" diff HEAD --exit-code
+          mkdir -p "$RUNNER_TEMP/crawl-runtime" "$RUNNER_TEMP/regression"
+          printf 'CRAWL4_AI_BASE_DIRECTORY=%s\n' "$RUNNER_TEMP/crawl-runtime" >> "$GITHUB_ENV"
+          cp "$RUNNER_TEMP/head/$SOURCE_TEST" "$RUNNER_TEMP/regression/"
+          cmp "$RUNNER_TEMP/head/$SOURCE_TEST" "$RUNNER_TEMP/regression/${SOURCE_TEST##*/}"
+          sha256sum "$RUNNER_TEMP/regression/${SOURCE_TEST##*/}"
+      - name: Install actual package and test dependencies
+        id: package_install
+        shell: bash
+        run: |
+          python -m pip install -e "$RUNNER_TEMP/head" pytest pytest-asyncio black==26.10.1
+          python -m pip check
+          python --version
+          python -m pip freeze --exclude-editable
+      - name: Run the same BFS regression against base and candidate
+        shell: bash
+        env:
+          BASE_FAILING_CASES: 'test_cancelled_frontier_checkpoint_uses_only_json_scores,test_discovery_hook_accepts_url_parent_pair_list,test_duplicate_pending_scores_follow_first_parent[first_score1-False],test_duplicate_pending_scores_follow_first_parent[first_score1-True],test_resumed_frontier_keeps_score_when_capped[False],test_resumed_frontier_keeps_score_when_capped[True],test_score_belongs_to_requested_result_and_survives_resume[False],test_score_belongs_to_requested_result_and_survives_resume[True]'
+          CASE_COUNT: '10'
+        run: |
+          for revision in base head; do
+            (
+              cd "$RUNNER_TEMP/$revision"
+              export PYTHONPATH="$PWD"
+              echo "quality_source unclecode/crawl4ai $(git rev-parse HEAD) $(git rev-parse HEAD^{tree})"
+              python -c 'import crawl4ai, pathlib; assert pathlib.Path(crawl4ai.__file__).resolve() == pathlib.Path.cwd() / "crawl4ai/__init__.py"; print("PYTEST_IMPORT", crawl4ai.__file__)'
+              set +e
+              python -m pytest -q -p no:cacheprovider --import-mode=importlib \
+                --confcutdir "$RUNNER_TEMP/regression" "$RUNNER_TEMP/regression/${SOURCE_TEST##*/}" \
+                --junitxml="$RUNNER_TEMP/$revision.xml"
+              rc=$?
+              set -e
+              echo "quality_exit $rc"
+              REVISION="$revision" RESULT_EXIT="$rc" REPORT="$RUNNER_TEMP/$revision.xml" python - <<'RESULTS'
+          import os
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse(os.environ["REPORT"]).findall(".//testcase")
+          failures = {case.attrib["name"] for case in cases if case.find("failure") is not None}
+          errors = {case.attrib["name"] for case in cases if case.find("error") is not None}
+          skipped = {case.attrib["name"] for case in cases if case.find("skipped") is not None}
+          expected = set(os.environ["BASE_FAILING_CASES"].split(",")) if os.environ["REVISION"] == "base" else set()
+          print("BFS_REGRESSION", len(cases), sorted(failures), sorted(errors), sorted(skipped))
+          assert len(cases) == int(os.environ["CASE_COUNT"])
+          assert failures == expected and not errors and not skipped
+          assert int(os.environ["RESULT_EXIT"]) == bool(expected)
+          RESULTS
+              python -m pytest -q -p no:cacheprovider \
+                tests/deep_crawling/test_bfs_max_pages_next_level.py \
+                tests/deep_crawling/test_deep_crawl_reuse_2309.py \
+                tests/deep_crawling/test_deep_crawl_dispatcher_batch_size.py \
+                tests/deep_crawling/test_deep_crawl_cancellation.py \
+                tests/deep_crawling/test_deep_crawl_resume.py
+            )
+          done
+      - name: Check formatting of new BFS regression and changed source ranges
+        if: ${{ !cancelled() && steps.package_install.outcome == 'success' }}
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/head"
+          python -m black --check --diff "$SOURCE_TEST"
+          source_file=crawl4ai/deep_crawling/bfs_strategy.py
+          python -m black --version
+          for revision in base head; do
+            cp "$RUNNER_TEMP/$revision/$source_file" "$RUNNER_TEMP/$revision-bfs-format.py"
+            python -m black --quiet "$RUNNER_TEMP/$revision-bfs-format.py"
+          done
+          python - <<'FORMAT'
+          from collections import Counter
+          from difflib import SequenceMatcher
+          import os
+          from pathlib import Path
+
+          root = Path(os.environ["RUNNER_TEMP"])
+
+          def edits(revision):
+              original = (root / revision / "crawl4ai/deep_crawling/bfs_strategy.py").read_bytes().splitlines(keepends=True)
+              formatted = (root / f"{revision}-bfs-format.py").read_bytes().splitlines(keepends=True)
+              matcher = SequenceMatcher(None, original, formatted, autojunk=False)
+              return Counter(
+                  (tuple(original[begin:end]), tuple(formatted[after:stop]))
+                  for tag, begin, end, after, stop in matcher.get_opcodes() if tag != "equal"
+              )
+
+          base, head = edits("base"), edits("head")
+          novel = head - base
+          print("BLACK_BASE_EDITS", sum(base.values()), "BLACK_HEAD_EDITS", sum(head.values()))
+          assert not novel, list(novel.elements())
+          FORMAT
+          git diff --check HEAD^ HEAD
+      - name: Validate browser delivery with a loopback graph
+        if: ${{ !cancelled() && steps.package_install.outcome == 'success' }}
+        shell: bash
+        run: |
+          timeout 360s crawl4ai-setup
+          cat > "$RUNNER_TEMP/bfs_browser_fixture.py" <<'BROWSER'
+          """Validate score ownership through the installed crawler and a loopback page graph."""
+          import asyncio
+          from collections import Counter
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          import json
+          import os
+          from threading import Thread
+          from urllib.parse import urlsplit
+
+          from crawl4ai import AsyncWebCrawler, BrowserConfig, CacheMode, CrawlerRunConfig
+          from crawl4ai.deep_crawling import BFSDeepCrawlStrategy
+          from crawl4ai.deep_crawling.scorers import URLScorer
+
+          SCORES = {"/zero": 0.0, "/negative": -0.5, "/redirect": 0.8}
+
+
+          class Pages(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  route = urlsplit(self.path).path
+                  if route == "/redirect":
+                      self.send_response(302)
+                      self.send_header("Location", "/zero")
+                      self.end_headers()
+                      return
+                  if route == "/":
+                      body = (
+                          "<main><h1>Crawl score fixture seed</h1>"
+                          '<p><a href="/zero">Zero score page</a></p>'
+                          '<p><a href="/negative">Negative score page</a></p>'
+                          '<p><a href="/redirect">Redirect score page</a></p></main>'
+                      )
+                  elif route in {"/zero", "/negative"}:
+                      body = "<main><h1>Local leaf</h1><p>Only the seed has outgoing links.</p></main>"
+                  else:
+                      self.send_error(404)
+                      return
+                  payload = f"<html><body>{body}</body></html>".encode()
+                  self.send_response(200)
+                  self.send_header("Content-Type", "text/html; charset=utf-8")
+                  self.send_header("Content-Length", str(len(payload)))
+                  self.end_headers()
+                  self.wfile.write(payload)
+
+              def log_message(self, *args):
+                  pass
+
+
+          class FixedURLScorer(URLScorer):
+              def __init__(self):
+                  super().__init__()
+                  self.calls = Counter()
+
+              def _calculate_score(self, url: str) -> float:
+                  path = urlsplit(url).path
+                  self.calls[path] += 1
+                  return SCORES[path]
+
+
+          def snapshot(result):
+              metadata = result.metadata or {}
+              return {
+                  "success": result.success,
+                  "parent": metadata.get("parent_url"),
+                  "has_score": "score" in metadata,
+                  "score": metadata.get("score"),
+                  "redirected_path": urlsplit(result.redirected_url).path if result.redirected_url else None,
+              }
+
+
+          async def visit(crawler, seed, *, stream, expect_fixed):
+              scorer = FixedURLScorer()
+              config = CrawlerRunConfig(
+                  deep_crawl_strategy=BFSDeepCrawlStrategy(
+                      max_depth=1, score_threshold=-0.5, url_scorer=scorer,
+                  ),
+                  stream=stream,
+                  cache_mode=CacheMode.BYPASS,
+                  page_timeout=15_000,
+                  verbose=False,
+              )
+              delivered = {}
+              retained = {}
+              responses = await crawler.arun(seed, config=config)
+
+              def remember(result):
+                  path = urlsplit(result.url).path
+                  assert path not in retained, path
+                  delivered[path] = snapshot(result)
+                  retained[path] = result
+
+              if stream:
+                  async for result in responses:
+                      remember(result)
+              else:
+                  for result in responses:
+                      remember(result)
+              final = {path: snapshot(result) for path, result in retained.items()}
+              print(json.dumps({"stream": stream, "fixed": expect_fixed, "delivered": delivered, "final": final}, sort_keys=True))
+              assert set(delivered) == {"/", *SCORES}
+              assert all(entry["success"] for entry in final.values())
+              assert final["/redirect"]["redirected_path"] == "/zero"
+              assert scorer.calls == {path: 1 for path in SCORES}
+              assert all(final[path]["parent"] == seed for path in SCORES)
+              if expect_fixed:
+                  assert delivered == final
+                  assert not final["/"]["has_score"]
+                  assert {path: final[path]["score"] for path in SCORES} == SCORES
+                  assert all(final[path]["has_score"] for path in SCORES)
+              else:
+                  assert final["/"]["has_score"] and final["/"]["score"] in SCORES.values()
+                  assert all(not final[path]["has_score"] for path in SCORES)
+                  if stream:
+                      assert not delivered["/"]["has_score"]
+
+
+          async def main(origin, expect_fixed):
+              async with AsyncWebCrawler(config=BrowserConfig(headless=True, verbose=False)) as crawler:
+                  for stream in (False, True):
+                      await visit(crawler, origin, stream=stream, expect_fixed=expect_fixed)
+
+
+          if __name__ == "__main__":
+              with ThreadingHTTPServer(("127.0.0.1", 0), Pages) as server:
+                  thread = Thread(target=server.serve_forever, daemon=True)
+                  thread.start()
+                  try:
+                      origin = f"http://127.0.0.1:{server.server_port}/"
+                      asyncio.run(asyncio.wait_for(main(origin, os.environ["BFS_EXPECT_FIXED"] == "1"), timeout=90))
+                  finally:
+                      server.shutdown()
+                      thread.join()
+          BROWSER
+          for revision in base head; do
+            (
+              cd "$RUNNER_TEMP/$revision"
+              export PYTHONPATH="$PWD"
+              export BFS_EXPECT_FIXED=0
+              if [ "$revision" = head ]; then
+                export BFS_EXPECT_FIXED=1
+              fi
+              echo "browser_source unclecode/crawl4ai $(git rev-parse HEAD) $(git rev-parse HEAD^{tree})"
+              timeout 110s python "$RUNNER_TEMP/bfs_browser_fixture.py"
+            )
+          done
+      - name: Always verify exact tracked source
+        if: always()
+        shell: bash
+        run: |
+          for revision in base head; do
+            (
+              cd "$RUNNER_TEMP/$revision"
+              if [ "$revision" = base ]; then
+                test "$(git rev-parse HEAD)" = "$SOURCE_BASE"
+                test "$(git rev-parse HEAD^{tree})" = "$SOURCE_BASE_TREE"
+              else
+                test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+                test "$(git rev-parse HEAD^{tree})" = "$SOURCE_HEAD_TREE"
+              fi
+              git diff HEAD --exit-code
+            )
+          done
