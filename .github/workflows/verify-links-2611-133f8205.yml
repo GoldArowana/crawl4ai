@@ -1,0 +1,181 @@
+name: Validate Crawl4AI protected Markdown destinations
+on:
+  push:
+    branches: [codex-validation.links-2611-133f8205]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      BASE_SHA: f04fb567219f6a4e07bf38a1b0679972c293009d
+      BASE_TREE: 8ff5da7e4895f86cf22c0fae3cf840ffc56ee4e4
+      HEAD_SHA: 990ed90a5ad2bce742cd0df92094c00cdef5db38
+      HEAD_TREE: dd86e390c4ba8e9efabcbc3ce22e44fbc8a5ec4e
+      PYTHONDONTWRITEBYTECODE: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+      OPENBLAS_NUM_THREADS: '1'
+      CHECK_INSTALLED_CRAWL: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Check repository, event, source commits and trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = GoldArowana/crawl4ai
+          test "$GITHUB_EVENT_NAME" = push
+          test "$(git config --get remote.origin.url | sed 's/\.git$//')" = https://github.com/GoldArowana/crawl4ai
+          test "$(git ls-remote https://github.com/unclecode/crawl4ai.git refs/heads/develop | cut -f1)" = "$BASE_SHA"
+          echo "source unclecode/crawl4ai $BASE_SHA -> GoldArowana/crawl4ai $HEAD_SHA"
+          test "$GITHUB_REF" = refs/heads/codex-validation.links-2611-133f8205
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$HEAD_SHA"
+          test "$(git rev-parse HEAD^1^1)" = 737a3dfe2dc787c7c905abc012d9c2f9c6a249c9
+          test "$(git rev-parse HEAD^1^2)" = "$BASE_SHA"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD^ HEAD)" = .github/workflows/verify-links-2611-133f8205.yml
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/head" "$HEAD_SHA"
+          test "$(git -C "$RUNNER_TEMP/head" rev-parse HEAD^{tree})" = "$HEAD_TREE"
+          test "$(git -C "$RUNNER_TEMP/base" rev-parse HEAD^{tree})" = "$BASE_TREE"
+          printf 'event %s %s\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/regression"
+          cp "$RUNNER_TEMP/head/tests/test_markdown_protected_links.py" "$RUNNER_TEMP/regression/"
+          echo "756110a655d28614fd6d76b0cf6bcc8f02041ecfba06f4d393373c1944ee486c  $RUNNER_TEMP/regression/test_markdown_protected_links.py" | sha256sum -c -
+          cat > "$RUNNER_TEMP/probe.py" <<'PROBE'
+          """Focused comparison of the unchanged HTML2Text and citation implementation."""
+          from pathlib import Path
+          import gzip,hashlib,subprocess,sys,os,json,types
+          HERE=Path(__file__).resolve().parent
+          def load():
+              q=None
+              if len(sys.argv)>1 and sys.argv[1]=='snapshot':
+                  q=json.load(gzip.open(HERE.parent/'proof/24-linkcode.gz'))
+              def module(name,package=False):
+                  m=types.ModuleType(name)
+                  sys.modules[name]=m
+                  if package:m.__path__=[]
+                  m.__package__=name if package else name.rsplit('.',1)[0]
+                  if '.' in name:setattr(sys.modules[m.__package__ if not package else name.rsplit('.',1)[0]],name.rsplit('.',1)[1],m)
+                  return m
+              module('crawl4ai',True)
+              module('crawl4ai.html2text',True)
+              module('crawl4ai.models').MarkdownGenerationResult=types.SimpleNamespace
+              module('crawl4ai.content_filter_strategy').RelevantContentFilter=object
+              for i,name in [(6,'html2text.config'),(7,'html2text._typing'),(8,'html2text.elements'),(2,'html2text.utils'),(0,'html2text'),(1,'markdown_generation_strategy')]:
+                  path='crawl4ai/'+name.replace('.','/')+('/__init__'if not i else '')+'.py'
+                  if q:
+                      blob=q['repository'][f'f{i}']
+                      assert not blob['isTruncated'] and f'f{i}:object(expression:"f04fb567219f6a4e07bf38a1b0679972c293009d:{path}")' in q['_query']
+                      b=blob['text'].encode()
+                      oid=blob['oid']
+                  else:
+                      b=Path(path).read_bytes()
+                      oid=subprocess.check_output(['git','rev-parse','HEAD:'+path],text=True).strip()
+                  assert hashlib.sha1(f'blob {len(b)}\0'.encode()+b).hexdigest()==oid
+                  fullname='crawl4ai.'+name
+                  m=sys.modules[fullname] if not i else module(fullname)
+                  m.__file__=str(Path(path).resolve())
+                  exec(compile(b,path,'exec'),m.__dict__)
+          def run():
+              from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
+              base='https://example.com/docs/page.html'
+              cases=[('https://other.example/help','https://other.example/help'),('guide','https://example.com/docs/guide'),('//cdn.example/help','https://cdn.example/help'),('report 2026.pdf','https://example.com/docs/report 2026.pdf'),('//[broken','//[broken'),('https://example.org／docs','https://example.org／docs')]
+              errors=[]
+              for dest,resolved in cases:
+                  for protect in (True,False):
+                      for inline in (True,False):
+                          x=DefaultMarkdownGenerator(options={'protect_links':protect,'inline_links':inline}).generate_markdown(f'<p>Before <a href="{dest}">Target</a> then <a href="next">Next</a>.</p>',base_url=base)
+                          needurl=f'<{resolved}>' if protect else resolved.replace('[',r'\[')if inline else resolved
+                          need=f'[Target]({needurl})' if inline else '[1]: '+needurl
+                          good=not x._generation_failed and need in x.raw_markdown and 'https://example.com/docs/next' in x.raw_markdown
+                          if protect and inline:
+                              good=good and ('⟨1⟩ '+resolved+': Target\n' in x.references_markdown and 'https://example.com/docs/next: Next\n' in x.references_markdown)
+                          if not protect:assert good, (dest,x.raw_markdown)
+                          if not good:errors.append([dest,inline,x.raw_markdown.strip()])
+              print('control 12 unprotected Markdown destinations and neighboring links preserved')
+              print('observed '+json.dumps(dict(failures=len(errors),protected=12,raw_errors=errors),ensure_ascii=False))
+              return int(bool(errors))
+          if __name__=='__main__':
+              if not os.environ.get('CHECK_INSTALLED_CRAWL'):
+                  load()
+              else:
+                  from crawl4ai import markdown_generation_strategy,html2text
+                  for mod in (markdown_generation_strategy,html2text):
+                      assert Path(mod.__file__).resolve().is_relative_to(Path.cwd()/'crawl4ai')
+              if len(sys.argv)>1 and sys.argv[1]=='pytest':
+                  import pytest
+                  sys.exit(pytest.main(['-p','no:cacheprovider','-q','--tb=short']+sys.argv[2:]))
+              sys.exit(run())
+          PROBE
+          echo "22183fed0324fdb9da7de4e0945a512599e41adf364e0e2b5ba14b9f12f3b63c  $RUNNER_TEMP/probe.py" | sha256sum -c -
+      - name: Install declared dependencies and verify clean sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install "$RUNNER_TEMP/head" pytest pytest-asyncio black==26.10.1
+          python -m pip check
+          python --version
+          python -m pip list
+          git -C "$RUNNER_TEMP/head" diff HEAD --exit-code
+          git -C "$RUNNER_TEMP/base" diff HEAD --exit-code
+      - name: Compare the normal package imports on base and head
+        shell: bash
+        run: |
+          set -euo pipefail
+          for revision in base head; do
+            (
+              cd "$RUNNER_TEMP/$revision"
+              export PYTHONPATH="$PWD"
+              export CRAWL4_AI_BASE_DIRECTORY="$RUNNER_TEMP/crawl-$revision"
+              mkdir -p "$CRAWL4_AI_BASE_DIRECTORY"
+              echo "quality_source unclecode/crawl4ai $(git rev-parse HEAD) $(git rev-parse HEAD^{tree})"
+              code=0
+              python -B "$RUNNER_TEMP/probe.py" > "$RUNNER_TEMP/$revision.log" || code=$?
+              cat "$RUNNER_TEMP/$revision.log"
+              echo "quality_exit $code"
+              grep -qx 'control 12 unprotected Markdown destinations and neighboring links preserved' "$RUNNER_TEMP/$revision.log"
+              if [ "$revision" = base ]; then
+                test "$code" = 1
+                grep -q '^observed {"failures": 12, "protected": 12,' "$RUNNER_TEMP/base.log"
+              else
+                test "$code" = 0
+                grep -q '^observed {"failures": 0, "protected": 12,' "$RUNNER_TEMP/head.log"
+                python -m black --check tests/test_markdown_protected_links.py
+                python -m pytest -p no:cacheprovider -q tests/test_markdown_protected_links.py
+              fi
+              python -m pytest -p no:cacheprovider -q tests/test_markdown_malformed_urls.py tests/test_markdown_quoted_link_title.py tests/unit/test_reference_link_titles.py tests/test_markdown_preserved_void.py tests/test_base_href_relative_links.py tests/test_base_href_markdown.py tests/test_markdown_generator_validation_1880.py tests/test_table_gfm_compliance.py tests/test_format_html_parser.py
+              git diff HEAD --exit-code
+            )
+          done
+      - name: Confirm the new regression cases fail on develop
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/base"
+          export PYTHONPATH="$PWD"
+          export CRAWL4_AI_BASE_DIRECTORY="$RUNNER_TEMP/crawl-base"
+          code=0
+          python -m pytest -p no:cacheprovider -q --tb=short "$RUNNER_TEMP/regression/test_markdown_protected_links.py" > "$RUNNER_TEMP/regression.log" || code=$?
+          cat "$RUNNER_TEMP/regression.log"
+          test "$code" = 1
+          grep -q '24 failed, 6 passed' "$RUNNER_TEMP/regression.log"
+      - name: Recheck both tracked trees after validation
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C "$RUNNER_TEMP/head" rev-parse HEAD)" = "$HEAD_SHA"
+          test "$(git -C "$RUNNER_TEMP/base" rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C "$RUNNER_TEMP/head" rev-parse HEAD^{tree})" = "$HEAD_TREE"
+          test "$(git -C "$RUNNER_TEMP/base" rev-parse HEAD^{tree})" = "$BASE_TREE"
+          git -C "$RUNNER_TEMP/head" diff HEAD --exit-code
+          git -C "$RUNNER_TEMP/base" diff HEAD --exit-code
+          echo "verified tracked source $BASE_SHA $HEAD_SHA"
