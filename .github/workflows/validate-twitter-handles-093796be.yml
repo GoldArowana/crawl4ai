@@ -1,0 +1,164 @@
+name: Validate Crawl4AI TwitterHandle extraction
+on:
+  push:
+    branches: [codex-validation.crawl-handles-093796be]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      BASE_SHA: fffe3a683ccbba1a4e3c725c4afc6d39d3597950
+      BASE_TREE: cf227f8dc6a9a28b1570132cfdb9606b5f69e76c
+      HEAD_SHA: d8ed46b794f1ba88fa2d685ffb03d4d3da6ef43a
+      HEAD_TREE: 6e807ec478fb702870560576cc74c14a72827c76
+      PYTHONDONTWRITEBYTECODE: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Check repository, event, source commits and trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = GoldArowana/crawl4ai
+          test "$GITHUB_EVENT_NAME" = push
+          test "$(git config --get remote.origin.url | sed 's/\.git$//')" = https://github.com/GoldArowana/crawl4ai
+          test "$(git ls-remote https://github.com/unclecode/crawl4ai.git refs/heads/develop | cut -f1)" = "$BASE_SHA"
+          echo "source unclecode/crawl4ai $BASE_SHA -> GoldArowana/crawl4ai $HEAD_SHA"
+          test "$GITHUB_REF" = refs/heads/codex-validation.crawl-handles-093796be
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$HEAD_SHA"
+          test "$(git rev-parse HEAD^^)" = "$BASE_SHA"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD^ HEAD)" = .github/workflows/validate-twitter-handles-093796be.yml
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/head" "$HEAD_SHA"
+          test "$(git -C "$RUNNER_TEMP/head" rev-parse HEAD^{tree})" = "$HEAD_TREE"
+          test "$(git -C "$RUNNER_TEMP/base" rev-parse HEAD^{tree})" = "$BASE_TREE"
+          printf 'event %s %s\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/regression"
+          cp "$RUNNER_TEMP/head/tests/unit/test_regex_twitter_handle.py" "$RUNNER_TEMP/regression/"
+          echo "092d93d483291aba8df2645d78d4c722681f354b65c95c296b276b87ee6557e1  $RUNNER_TEMP/regression/test_regex_twitter_handle.py" | sha256sum -c -
+          cat > "$RUNNER_TEMP/probe.py" <<'PROBE'
+          """Probe only extraction behavior of the two classes in the exact local checkout."""
+          from pathlib import Path
+          import ast, json, asyncio, hashlib, subprocess, sys
+          def verify(f):
+           src=Path(f).read_bytes()
+           stamp=subprocess.check_output(['git','rev-parse','HEAD:'+f]).decode().strip()
+           assert hashlib.sha1(f'blob {len(src)}\0'.encode()+src).hexdigest()==stamp
+           return ast.parse(src)
+          def check(R):
+           page=next(ast.literal_eval(n.value) for n in verify('tests/regression/conftest.py').body if isinstance(n,ast.Assign) and isinstance(n.targets[0],ast.Name) and n.targets[0].id=='REGEX_TEST_HTML')
+           cases=[('fixture',page,['@crawl4ai']),('email','support@example.com',[]),('mixed','<p>one+tag@host.com. Try @help_now.</p>', ['@help_now']),('over','@Abcde1234567890x',[]),('adjacent','@first@second',[]),('extra-at','@@team',[])]
+           controls=[('repeated','@twice, @twice; @twice!',['@twice','@twice','@twice']),('max','@Abcde1234567890',['@Abcde1234567890']),('line','@username\n@mention',['@username','@mention']),('short','@a @b_c',['@a','@b_c']),('punct','(@abc_123), [@def].',['@abc_123','@def']),('zh','欢迎关注@team_7！',['@team_7']),('legacy','RT@username RT:@mention RT @test',['@username','@mention','@test']),('blank','',[]),('singleAt','@',[])]
+           err={};url='https://example.org/regex-test'
+           for name,text,expected in controls+cases:
+            for fl,pattern in [('handle',R.TwitterHandle),('pair',R.TwitterHandle|R.Email),('all',R.All)]:
+             st=R(pattern=pattern)
+             found=st.extract(url,text)
+             if name=='fixture':
+              assert st.run(url,[text])==asyncio.run(st.arun(url,[text]))==found
+              if fl!='handle':assert [m['value'] for m in found if m['label']=='email']==['support@crawl4ai.com','sales@example.org']
+             assert all(m['url']==url and m['value']==text[slice(*m['span'])] for m in found)
+             selected=[m for m in found if m['label']=='twitter_handle']
+             handles=[m['value'] for m in selected]
+             if handles!=expected or (name=='fixture' and selected[0]['span'][0]!=page.index('@crawl4ai on social')):
+              err.setdefault(name,{})[fl]=handles
+           custom=R(pattern=R.TwitterHandle,custom={'twitter_handle':'@@[A-Za-z]+'}).extract(url,'@@Custom and @ignored.')
+           assert len(custom)==1 and custom[0]['value']=='@@Custom'
+           assert not any(n in err for n,_,_ in controls)
+           print("control repeated,max15,newline,short,punctuation,zh,retweet,empty,single-at,custom,email,spans ok")
+           print('observed '+json.dumps(dict(failed=err,total=(len(cases)+len(controls))*3),sort_keys=True))
+           if err:sys.exit(1)
+          from crawl4ai import RegexExtractionStrategy, AsyncWebCrawler, CrawlerRunConfig, CacheMode
+          from crawl4ai.async_crawler_strategy import AsyncHTTPCrawlerStrategy
+          import inspect
+          assert Path(inspect.getfile(RegexExtractionStrategy)).resolve() == Path('crawl4ai/extraction_strategy.py').resolve()
+          async def raw_html():
+              page=next(ast.literal_eval(n.value) for n in verify('tests/regression/conftest.py').body if isinstance(n,ast.Assign) and isinstance(n.targets[0],ast.Name) and n.targets[0].id=='REGEX_TEST_HTML')
+              regex=RegexExtractionStrategy(pattern=RegexExtractionStrategy.TwitterHandle|RegexExtractionStrategy.Email)
+              async with AsyncWebCrawler(crawler_strategy=AsyncHTTPCrawlerStrategy()) as crawler:
+                  result=await crawler.arun("raw:"+page,config=CrawlerRunConfig(cache_mode=CacheMode.BYPASS,extraction_strategy=regex))
+              assert result.success
+              matches=json.loads(result.extracted_content)
+              assert [m["value"] for m in matches if m["label"]=="email"]==["support@crawl4ai.com","sales@example.org"]
+              handles=[m["value"] for m in matches if m["label"]=="twitter_handle"]
+              expected=["@crawl4ai","@example","@crawl4ai"] if Path.cwd().name=="base" else ["@crawl4ai"]
+              assert handles==expected, handles
+              print("raw_html",handles)
+          asyncio.run(raw_html())
+          check(RegexExtractionStrategy)
+          PROBE
+          echo "5b81f1aff5c2421454c1b204c93f4b9e68fe820556dc81ae9c7e39c67ab4590c  $RUNNER_TEMP/probe.py" | sha256sum -c -
+      - name: Install declared dependencies and verify clean sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install "$RUNNER_TEMP/head" pytest pytest-asyncio black==26.10.1
+          python -m pip check
+          python --version
+          python -m pip list
+          git -C "$RUNNER_TEMP/head" diff HEAD --exit-code
+          git -C "$RUNNER_TEMP/base" diff HEAD --exit-code
+      - name: Compare the normal package imports on base and head
+        shell: bash
+        run: |
+          set -euo pipefail
+          for revision in base head; do
+            (
+              cd "$RUNNER_TEMP/$revision"
+              export PYTHONPATH="$PWD"
+              export CRAWL4_AI_BASE_DIRECTORY="$RUNNER_TEMP/crawl-$revision"
+              mkdir -p "$CRAWL4_AI_BASE_DIRECTORY"
+              echo "quality_source unclecode/crawl4ai $(git rev-parse HEAD) $(git rev-parse HEAD^{tree})"
+              code=0
+              python -B "$RUNNER_TEMP/probe.py" > "$RUNNER_TEMP/$revision.log" || code=$?
+              cat "$RUNNER_TEMP/$revision.log"
+              echo "quality_exit $code"
+              grep -q '^control repeated,max15,newline,short,punctuation,zh,retweet,empty,single-at,custom,email,spans ok$' "$RUNNER_TEMP/$revision.log"
+              grep -q '^observed {' "$RUNNER_TEMP/$revision.log"
+              if [ "$revision" = base ]; then
+                test "$code" = 1
+                grep '^observed ' "$RUNNER_TEMP/base.log" | grep -q 'adjacent.*email.*extra-at.*fixture.*mixed.*over'
+              else
+                test "$code" = 0
+                python -m black --check tests/unit/test_regex_twitter_handle.py
+                python -m pytest -p no:cacheprovider -q tests/unit/test_regex_twitter_handle.py
+              fi
+              python -m pytest -p no:cacheprovider -q tests/unit/test_regex_strategy_serialization.py
+              git diff HEAD --exit-code
+            )
+          done
+      - name: Confirm the new regression cases fail on develop
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/base"
+          export PYTHONPATH="$PWD"
+          export CRAWL4_AI_BASE_DIRECTORY="$RUNNER_TEMP/crawl-base"
+          code=0
+          python -m pytest -p no:cacheprovider -q --tb=short "$RUNNER_TEMP/regression/test_regex_twitter_handle.py" > "$RUNNER_TEMP/regression.log" || code=$?
+          cat "$RUNNER_TEMP/regression.log"
+          test "$code" = 1
+          grep -q '6 failed, 2 passed' "$RUNNER_TEMP/regression.log"
+      - name: Recheck both tracked trees after validation
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C "$RUNNER_TEMP/head" rev-parse HEAD)" = "$HEAD_SHA"
+          test "$(git -C "$RUNNER_TEMP/base" rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C "$RUNNER_TEMP/head" rev-parse HEAD^{tree})" = "$HEAD_TREE"
+          test "$(git -C "$RUNNER_TEMP/base" rev-parse HEAD^{tree})" = "$BASE_TREE"
+          git -C "$RUNNER_TEMP/head" diff HEAD --exit-code
+          git -C "$RUNNER_TEMP/base" diff HEAD --exit-code
+          echo "verified tracked source $BASE_SHA $HEAD_SHA"
