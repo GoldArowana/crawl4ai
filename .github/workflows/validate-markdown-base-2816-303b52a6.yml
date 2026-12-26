@@ -1,0 +1,205 @@
+name: Validate Crawl4AI document and template base URLs
+on:
+  push:
+    branches: [codex-validation.base-2816-303b52a6]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      BASE_SHA: f04fb567219f6a4e07bf38a1b0679972c293009d
+      BASE_TREE: 8ff5da7e4895f86cf22c0fae3cf840ffc56ee4e4
+      PUBLIC_SHA: 2ab7757f74a5cdb4e93b5af24494ac23ffb14969
+      PUBLIC_TREE: 29d0a693e682b08af7abccad427932c3435897c4
+      HEAD_SHA: bce0a99194cb043e316a6bdf7508a51dd2a1ea11
+      HEAD_TREE: 86544ec12fd5f1e79d76dbdddc4e20c0a115ac74
+      PYTHONDONTWRITEBYTECODE: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Check repository, event, source commits and trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = GoldArowana/crawl4ai
+          test "$(git remote get-url origin)" = "https://github.com/GoldArowana/crawl4ai"
+          test "$GITHUB_REF" = refs/heads/codex-validation.base-2816-303b52a6
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$HEAD_SHA"
+          test "$(git rev-parse HEAD^^)" = "2ab7757f74a5cdb4e93b5af24494ac23ffb14969"
+          test "$(git rev-parse HEAD^^^2)" = "$BASE_SHA"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD^ HEAD)" = .github/workflows/validate-markdown-base-2816-303b52a6.yml
+          git worktree add --detach "$RUNNER_TEMP/public" "$PUBLIC_SHA"
+          test "$(git -C "$RUNNER_TEMP/public" rev-parse HEAD^{tree})" = "$PUBLIC_TREE"
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/head" "$HEAD_SHA"
+          test "$(git -C "$RUNNER_TEMP/head" rev-parse HEAD^{tree})" = "$HEAD_TREE"
+          test "$(git -C "$RUNNER_TEMP/base" rev-parse HEAD^{tree})" = "$BASE_TREE"
+          printf 'event %s %s\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/regression"
+          cp "$RUNNER_TEMP/head/tests/test_base_href_markdown.py" "$RUNNER_TEMP/regression/"
+          echo "1ae411e5f12f03f3b3b828743647a8db1c318b5e86d133a3af9074a494642794  $RUNNER_TEMP/regression/test_base_href_markdown.py" | sha256sum -c -
+          cat > "$RUNNER_TEMP/probe.py" <<'PROBE'
+          """Exercise the public scraper and converter with one relative link."""
+          import asyncio
+          import json
+          from pathlib import Path
+          import re
+          import sys
+
+          import crawl4ai
+          from crawl4ai import AsyncWebCrawler, CrawlerRunConfig
+          from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
+
+          assert Path(crawl4ai.__file__).resolve() == Path("crawl4ai/__init__.py").resolve()
+          PAGE = "https://example.com/app/index.html"
+          APP = "https://example.com/app/"
+          CASES = [
+              ("quoted", "<base href='sub/'>", APP + "sub/"),
+              ("missing", "", APP),
+              ("abs", '<base href="https://cdn.example.com/docs/">', "https://cdn.example.com/docs/"),
+              ("data_before", '<base data-href="alt/" href="sub/">', APP + "sub/"),
+              ("unquoted", "<base href=sub/ >", APP + "sub/"),
+              ("data_after", '<base href="sub/" data-href="alt/">', APP + "sub/"),
+              ("data_only", '<base data-href="alt/">', APP),
+              ("gt", '<base title="a > b" href="sub/">', APP + "sub/"),
+              ("comment", '<!-- <base href="ignored/"> --><base href="sub/">', APP + "sub/"),
+              ("comment_only", '<!-- <base href="ignored/"> -->', APP),
+              ("script", '<script>const tag = \'<base href="ignored/">\';</script><base href="sub/">', APP + "sub/"),
+              ("entity", '<base href="s&#117;b/">', APP + "sub/"),
+          ]
+
+
+          def get_link(result):
+              values = [item["href"] for key in ("internal", "external") for item in result.links[key]]
+              assert len(values) == 1, result.links
+              return values[0]
+
+
+          async def run():
+              crawler = AsyncWebCrawler()
+              errors = []
+              for name, head, prefix in CASES:
+                  expected = prefix + "page.html"
+                  html = (
+                      f"<html><head>{head}</head>"
+                      "<body><p>Read the <a href='page.html'>page</a> for more text here.</p></body></html>"
+                  )
+                  args = dict(url=PAGE, html=html, extracted_content=None,
+                              screenshot_data=None, pdf_data=None, verbose=False)
+                  quick = await crawler.aprocess_html(**args, config=CrawlerRunConfig(prefetch=True))
+                  assert get_link(quick) == expected, (name, "prefetch", quick.links)
+                  for source, selector in (("raw_html", None), ("cleaned_html", None), ("cleaned_html", "p")):
+                      config = CrawlerRunConfig(
+                          markdown_generator=DefaultMarkdownGenerator(content_source=source),
+                          css_selector=selector,
+                      )
+                      result = await crawler.aprocess_html(**args, config=config)
+                      actual = re.findall(r"\[page\]\(([^)]+)\)", result.markdown.raw_markdown)
+                      assert len(actual) == 1 and get_link(result) == expected, (name, actual, result.links)
+                      assert f"⟨1⟩ {actual[0]}:" in result.markdown.references_markdown, (name, actual, result.markdown.references_markdown)
+                      print(name, source, selector, "expected_and_links", expected, "markdown_and_references", actual[0])
+                      if source == "raw_html" or name in ("quoted", "missing", "abs", "data_before"):
+                          assert actual[0] == expected
+                      if actual[0] != expected:
+                          errors.append([name, source, selector, actual[0], expected])
+              print("control quoted+missing+absolute+data_before and all raw_html resolve once, regular and prefetch links match all 12 inputs")
+              print("observed", json.dumps(dict(total=3 * len(CASES), mismatches=len(errors), failed=sorted({e[0] for e in errors}))))
+              return bool(errors)
+
+
+          sys.exit(int(asyncio.run(run())))
+          PROBE
+          echo "56fd45a88a7ae1f5d4ce45c0693a53bc0dd81551a50d2a3498cc40ba7f4b0674  $RUNNER_TEMP/probe.py" | sha256sum -c -
+      - name: Install declared dependencies and verify clean sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install "$RUNNER_TEMP/head" pytest pytest-asyncio black==26.10.1
+          python -m pip check
+          python --version
+          python -m pip list
+          git -C "$RUNNER_TEMP/head" diff HEAD --exit-code
+          git -C "$RUNNER_TEMP/base" diff HEAD --exit-code
+          git -C "$RUNNER_TEMP/public" diff HEAD --exit-code
+      - name: Compare the normal package imports on base and head
+        shell: bash
+        run: |
+          set -euo pipefail
+          for revision in base head; do
+            (
+              cd "$RUNNER_TEMP/$revision"
+              export PYTHONPATH="$PWD"
+              export CRAWL4_AI_BASE_DIRECTORY="$RUNNER_TEMP/crawl-$revision"
+              mkdir -p "$CRAWL4_AI_BASE_DIRECTORY"
+              echo "quality_source unclecode/crawl4ai $(git rev-parse HEAD) $(git rev-parse HEAD^{tree})"
+              code=0
+              python -B "$RUNNER_TEMP/probe.py" > "$RUNNER_TEMP/$revision.log" || code=$?
+              cat "$RUNNER_TEMP/$revision.log"
+              echo "quality_exit $code"
+              grep -q '^control quoted+missing+absolute+data_before' "$RUNNER_TEMP/$revision.log"
+              grep -q '^observed {' "$RUNNER_TEMP/$revision.log"
+              if [ "$revision" = base ]; then
+                test "$code" = 1
+                grep '^observed ' "$RUNNER_TEMP/base.log" | grep -q 'data_after.*unquoted'
+              else
+                test "$code" = 0
+                python -m black --check tests/test_base_href_markdown.py
+              fi
+              python -m pytest -p no:cacheprovider -q tests/test_base_href_markdown.py tests/test_base_href_relative_links.py tests/test_prefetch_mode.py tests/test_markdown_generator_validation_1880.py tests/test_markdown_quoted_link_title.py tests/test_markdown_preserved_void.py tests/test_markdown_malformed_urls.py
+              git diff HEAD --exit-code
+            )
+          done
+      - name: Confirm the new regression cases fail on develop
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/base"
+          export PYTHONPATH="$PWD"
+          export CRAWL4_AI_BASE_DIRECTORY="$RUNNER_TEMP/crawl-base"
+          code=0
+          python -m pytest -p no:cacheprovider -q --tb=short "$RUNNER_TEMP/regression/test_base_href_markdown.py" > "$RUNNER_TEMP/regression.log" || code=$?
+          cat "$RUNNER_TEMP/regression.log"
+          test "$code" = 1
+          grep -q '5 failed, 18 passed' "$RUNNER_TEMP/regression.log"
+      - name: Confirm template regressions on the current public branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/public"
+          export PYTHONPATH="$PWD"
+          export CRAWL4_AI_BASE_DIRECTORY="$RUNNER_TEMP/crawl-public"
+          mkdir -p "$CRAWL4_AI_BASE_DIRECTORY"
+          python -c 'import crawl4ai, pathlib as p; assert p.Path(crawl4ai.__file__).resolve() == p.Path("crawl4ai/__init__.py").resolve()'
+          code=0
+          python -m pytest -p no:cacheprovider -q --tb=short "$RUNNER_TEMP/regression/test_base_href_markdown.py" > "$RUNNER_TEMP/public-regression.log" || code=$?
+          cat "$RUNNER_TEMP/public-regression.log"
+          test "$code" = 1
+          grep -q '3 failed, 20 passed' "$RUNNER_TEMP/public-regression.log"
+          test "$(grep -c '^FAILED .*::test_cleaned_markdown_ignores_template_base' "$RUNNER_TEMP/public-regression.log")" = 3
+      - name: Recheck the three tracked trees after validation
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C "$RUNNER_TEMP/head" rev-parse HEAD)" = "$HEAD_SHA"
+          test "$(git -C "$RUNNER_TEMP/base" rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C "$RUNNER_TEMP/head" rev-parse HEAD^{tree})" = "$HEAD_TREE"
+          test "$(git -C "$RUNNER_TEMP/base" rev-parse HEAD^{tree})" = "$BASE_TREE"
+          git -C "$RUNNER_TEMP/head" diff HEAD --exit-code
+          git -C "$RUNNER_TEMP/base" diff HEAD --exit-code
+          git -C "$RUNNER_TEMP/public" diff HEAD --exit-code
+          test "$(git -C "$RUNNER_TEMP/public" rev-parse HEAD)" = "$PUBLIC_SHA"
+          test "$(git -C "$RUNNER_TEMP/public" rev-parse HEAD^{tree})" = "$PUBLIC_TREE"
+          echo "verified public source $PUBLIC_SHA $PUBLIC_TREE"
+          echo "verified tracked source $BASE_SHA $HEAD_SHA"
