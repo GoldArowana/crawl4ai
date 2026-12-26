@@ -1,0 +1,103 @@
+name: Check HTTP attachment detection and inline responses
+on:
+  push:
+    branches: [codex-validation.crawl-http-673f7432]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      BASE_SHA: f04fb567219f6a4e07bf38a1b0679972c293009d
+      BASE_TREE: 8ff5da7e4895f86cf22c0fae3cf840ffc56ee4e4
+      HEAD_SHA: d3d35576a8e6f30631ac9d55b893e2a2efcab107
+      HEAD_TREE: 5c186902fe46b183e9478cb162b1f90b30ece29c
+      PYTHONDONTWRITEBYTECODE: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Check repository, event, source commits and trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = GoldArowana/crawl4ai
+          test "$(git remote get-url origin)" = "https://github.com/GoldArowana/crawl4ai"
+          test "$GITHUB_REF" = refs/heads/codex-validation.crawl-http-673f7432
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$HEAD_SHA"
+          test "$(git rev-parse HEAD^^)" = "$BASE_SHA"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD^ HEAD)" = .github/workflows/validate-http-disposition-673f7432.yml
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/head" "$HEAD_SHA"
+          test "$(git -C "$RUNNER_TEMP/head" rev-parse HEAD^{tree})" = "$HEAD_TREE"
+          test "$(git -C "$RUNNER_TEMP/base" rev-parse HEAD^{tree})" = "$BASE_TREE"
+          printf 'event %s %s\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/regression"
+          cp "$RUNNER_TEMP/head/tests/async/test_http_file_download.py" "$RUNNER_TEMP/regression/"
+          echo "c57a116ba05d22bb17eff691ae7250e2f02a4597ebd41c9082f1f00e5645e868  $RUNNER_TEMP/regression/test_http_file_download.py" | sha256sum -c -
+      - name: Install project dependencies and verify clean tracked sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install "$RUNNER_TEMP/head" pytest pytest-asyncio aiohttp==3.14.5
+          python -m pip check
+          python --version
+          python -m pip list
+          git -C "$RUNNER_TEMP/head" diff HEAD --exit-code
+          git -C "$RUNNER_TEMP/base" diff HEAD --exit-code
+
+      - name: Compare the project HTTP download tests on develop and the proposed change
+        shell: bash
+        run: |
+          set -euo pipefail
+          for revision in base head; do
+            (
+              cd "$RUNNER_TEMP/$revision"
+              unset AIOHTTP_NO_EXTENSIONS
+              export PYTHONPATH="$PWD"
+              export CRAWL4_AI_BASE_DIRECTORY="$RUNNER_TEMP/crawl-$revision"
+              mkdir -p "$CRAWL4_AI_BASE_DIRECTORY"
+              echo "quality_source unclecode/crawl4ai $(git rev-parse HEAD) $(git rev-parse HEAD^{tree})"
+              python -c 'import crawl4ai, pathlib as p; assert p.Path(crawl4ai.__file__).resolve() == p.Path("crawl4ai/__init__.py").resolve()'
+              python -c 'from aiohttp import http_parser as h; assert h.HttpResponseParser is not h.HttpResponseParserPy'
+              echo "pytest $revision default"
+              python -m pytest -p no:cacheprovider -q --tb=short tests/async/test_http_file_download.py
+              if [ "$revision" = base ]; then
+                echo "pytest base transplanted"
+                code=0
+                python -m pytest -p no:cacheprovider -q --tb=short "$RUNNER_TEMP/regression/test_http_file_download.py" > "$RUNNER_TEMP/transplant.log" || code=$?
+                cat "$RUNNER_TEMP/transplant.log"
+                test "$code" = 1
+                grep -q '3 failed, 16 passed' "$RUNNER_TEMP/transplant.log"
+                for case_name in test_html_response_unchanged test_attachment_html_treated_as_download test_is_file_download; do
+                  grep -q "^FAILED .*::$case_name" "$RUNNER_TEMP/transplant.log"
+                done
+              else
+                echo "pytest head pure-python"
+                export AIOHTTP_NO_EXTENSIONS=1
+                python -c 'from aiohttp import http_parser as h; assert h.HttpResponseParser is h.HttpResponseParserPy'
+                python -m pytest -p no:cacheprovider -q --tb=short tests/async/test_http_file_download.py
+              fi
+            )
+          done
+      - name: Recheck tracked source identities
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C "$RUNNER_TEMP/head" rev-parse HEAD)" = "$HEAD_SHA"
+          test "$(git -C "$RUNNER_TEMP/base" rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C "$RUNNER_TEMP/head" rev-parse HEAD^{tree})" = "$HEAD_TREE"
+          test "$(git -C "$RUNNER_TEMP/base" rev-parse HEAD^{tree})" = "$BASE_TREE"
+          git -C "$RUNNER_TEMP/head" diff HEAD --exit-code
+          git -C "$RUNNER_TEMP/base" diff HEAD --exit-code
+          echo "verified tracked source $BASE_SHA $HEAD_SHA"
